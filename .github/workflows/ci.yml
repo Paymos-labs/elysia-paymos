@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["20", "22"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - name: Smoke test ESM and CJS imports
+        run: |
+          node -e "import('./dist/esm/index.js').then((m) => { if (typeof m.paymos !== 'function' || typeof m.paymosWebhook !== 'function' || typeof m.signRequest !== 'function') throw new Error('Invalid ESM exports'); console.log('ESM OK:', Object.keys(m).length); })"
+          node -e "const m = require('./dist/cjs/index.js'); if (typeof m.paymos !== 'function' || typeof m.paymosWebhook !== 'function' || typeof m.signRequest !== 'function') throw new Error('Invalid CJS exports'); console.log('CJS OK:', Object.keys(m).length);"
+      - name: Verify npm package contents
+        run: npm pack --dry-run
