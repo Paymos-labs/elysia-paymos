@@ -67,6 +67,7 @@ describe("Paymos product truth constants", () => {
     expect((PAYMOS_WITHDRAWAL_NETWORKS as readonly string[]).includes("NEAR")).toBe(false);
     expect((PAYMOS_WITHDRAWAL_NETWORKS as readonly string[]).includes("SUI")).toBe(false);
     expect(PAYMOS_API_BASE_URL).toBe("https://api.paymos.io");
+    expect(PAYMOS_USER_AGENT).toBe("paymos-elysia/1.0.1");
   });
 });
 

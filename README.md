@@ -206,14 +206,15 @@ const verification = await verifyWebhookSignature({
 
 `paymosWebhook()` enforces the following fail-closed behavior in order:
 
-1. **Empty or missing `webhookSecret` -> `401` (`empty_secret`):** Never accepts unsigned traffic if configuration is absent; cancels any unread request stream.
+1. **Empty or missing `webhookSecret` -> `401` (`invalid_signature`):** Never accepts unsigned traffic if configuration is absent; cancels any unread request stream and masks internal configuration or clock failures as generic `invalid_signature` on default HTTP responses (while still passing the internal reason to server-side `onError` callbacks).
 2. **Oversized `Content-Length` -> `413` (`payload_too_large`):** Rejects declared oversized payloads before reading bytes.
-3. **Missing or malformed `X-Webhook-Signature` -> `401`:** Rejects missing headers, spaces around `=`, duplicate or leading-zero or non-integer `t=`, and malformed `v1=` hex values.
+3. **Missing or malformed `X-Webhook-Signature` -> `401`:** Rejects missing headers (`missing_signature`), spaces around `=`, duplicate or leading-zero or non-integer `t=`, and malformed `v1=` hex values (`malformed_header`).
 4. **Early replay-window rejection -> `401` (`timestamp_skew`):** Rejects stale or future timestamps outside `toleranceSeconds` (default `300s`, max `86400s`) before streaming the body.
 5. **Bounded raw-body reading -> `413` (`payload_too_large`):** Streams exact wire bytes up to `maxBodyBytes` (default `1 MiB`) and aborts immediately if exceeded.
-6. **Dual-`v1` HMAC verification -> `401`:** Verifies HMAC-SHA256 over the exact raw UTF-8 wire bytes (supporting 24-hour secret rotation with multiple `v1=` entries) using constant-time byte comparison.
-7. **Strict UTF-8, JSON object & envelope validation -> `400`:** Rejects invalid UTF-8, invalid JSON, non-object JSON payloads (`null`, arrays, primitives), and payloads missing required Paymos envelope fields (`event_id`, `event_type`, `version`, `occurred_at`, `data`).
-8. **Isolated raw parsing:** Uses a route-local custom parser (`parse: () => true`) compatible with both `aot: true` and `aot: false` and global `.onParse()` hooks so normal JSON body parsing on every other route in your Elysia app remains untouched.
+6. **Dual-`v1` HMAC verification -> `401` (`invalid_signature`):** Verifies HMAC-SHA256 over the exact raw UTF-8 wire bytes (supporting 24-hour secret rotation with multiple `v1=` entries) using constant-time byte comparison.
+7. **Strict UTF-8, JSON object & envelope validation -> `400`:** Rejects invalid UTF-8 (`invalid_utf8`), invalid JSON (`invalid_json`), non-object JSON payloads (`null`, arrays, primitives), and payloads missing required Paymos envelope fields (`event_id`, `event_type`, `version`, `occurred_at`, `data`) (`invalid_payload`).
+8. **RFC 9457 `ProblemDetails` error responses (`application/problem+json`):** All default webhook error responses (and fallbacks if a custom `onError` callback throws) return canonical RFC 9457 `ProblemDetails` (`{ type, title, status, detail, code }` linking to [Paymos Error Codes](https://paymos.io/docs/errors/codes)) with `Content-Type: application/problem+json; charset=utf-8`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`, using static safe messages with zero internal exception or server configuration leakage.
+9. **Isolated raw parsing:** Uses a route-local custom parser (`parse: () => true`) compatible with both `aot: true` and `aot: false` and global `.onParse()` hooks so normal JSON body parsing on every other route in your Elysia app remains untouched.
 
 > **Idempotency warning:** **NEVER deduplicate webhooks on the unsigned `X-Webhook-Id` HTTP header.** Because `X-Webhook-Id` is not covered by the HMAC signature, an intermediary or replay could vary it. Always deduplicate webhook deliveries on the signed `event.event_id` inside the verified JSON envelope, and gate money/business state transitions on the underlying resource ID (`invoice_id`, `withdrawal_id`, or payment-channel deposit `id`).
 

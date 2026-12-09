@@ -21,6 +21,7 @@ describe.skipIf(!hasBuiltDist)("Dual ESM + CJS built package smoke tests", () =>
     expect(typeof esm.buildCanonicalQuery).toBe("function");
     expect(typeof esm.signWebhook).toBe("function");
     expect(typeof esm.verifyWebhookSignature).toBe("function");
+    expect(esm.PAYMOS_USER_AGENT).toBe("paymos-elysia/1.0.1");
 
     const rawBody =
       '  { "event_id": "evt_esm", "event_type": "invoice.paid", "version": 1, "occurred_at": 1700000000, "data": {} }  ';
@@ -63,6 +64,27 @@ describe.skipIf(!hasBuiltDist)("Dual ESM + CJS built package smoke tests", () =>
     );
     expect(whRes.status).toBe(200);
     expect(await whRes.json()).toEqual({ received: true, id: "evt_esm" });
+
+    const errRes = await app.handle(
+      new Request("http://localhost/webhooks/paymos", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: rawBody,
+      }),
+    );
+    expect(errRes.status).toBe(401);
+    expect(errRes.headers.get("content-type")).toBe("application/problem+json; charset=utf-8");
+    expect(errRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(errRes.headers.get("cache-control")).toBe("no-store");
+    const errJson = (await errRes.json()) as Record<string, unknown>;
+    expect("error" in errJson).toBe(false);
+    expect(errJson).toEqual({
+      type: "https://paymos.io/docs/errors/codes#missing_signature",
+      title: "Unauthorized",
+      status: 401,
+      detail: "Missing webhook signature header.",
+      code: "missing_signature",
+    });
   });
 
   it("loads dist/cjs/index.js cleanly via require() and matches ESM exports", async () => {
@@ -76,6 +98,7 @@ describe.skipIf(!hasBuiltDist)("Dual ESM + CJS built package smoke tests", () =>
     expect(typeof cjs.buildCanonicalQuery).toBe("function");
     expect(typeof cjs.signWebhook).toBe("function");
     expect(typeof cjs.verifyWebhookSignature).toBe("function");
+    expect(cjs.PAYMOS_USER_AGENT).toBe("paymos-elysia/1.0.1");
 
     const signed = await cjs.signRequest({
       apiKey: "pk_test_key",
@@ -110,5 +133,20 @@ describe.skipIf(!hasBuiltDist)("Dual ESM + CJS built package smoke tests", () =>
     );
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
+
+    const cjsErr = await app.handle(
+      new Request("http://localhost/webhooks/paymos", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      }),
+    );
+    expect(cjsErr.status).toBe(401);
+    expect(cjsErr.headers.get("content-type")).toBe("application/problem+json; charset=utf-8");
+    expect(cjsErr.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(cjsErr.headers.get("cache-control")).toBe("no-store");
+    const cjsErrJson = (await cjsErr.json()) as Record<string, unknown>;
+    expect("error" in cjsErrJson).toBe(false);
+    expect(cjsErrJson.code).toBe("missing_signature");
   });
 });

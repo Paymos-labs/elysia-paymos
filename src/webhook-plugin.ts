@@ -103,6 +103,86 @@ export interface PaymosWebhookPluginOptions<TData = Record<string, unknown>> {
 
 const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const RFC7230_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const PAYMOS_PROBLEM_TYPE_BASE = "https://paymos.io/docs/errors/codes#";
+
+type WebhookProblemStatus = PaymosWebhookErrorContext["status"];
+
+const HTTP_TITLES: Readonly<Record<WebhookProblemStatus, string>> = {
+  400: "Bad Request",
+  401: "Unauthorized",
+  413: "Payload Too Large",
+  500: "Internal Server Error",
+};
+
+interface PublicWebhookProblem {
+  readonly code: string;
+  readonly detail: string;
+}
+
+const DEFAULT_SIGNATURE_PROBLEM: PublicWebhookProblem = {
+  code: "invalid_signature",
+  detail: "Webhook signature verification failed.",
+};
+
+const PUBLIC_WEBHOOK_PROBLEMS: Readonly<Record<PaymosWebhookErrorCode, PublicWebhookProblem>> = {
+  // Mask internal configuration, clock, and body-type failures on default 401 responses.
+  empty_secret: DEFAULT_SIGNATURE_PROBLEM,
+  invalid_tolerance: DEFAULT_SIGNATURE_PROBLEM,
+  invalid_timestamp: DEFAULT_SIGNATURE_PROBLEM,
+  invalid_body: DEFAULT_SIGNATURE_PROBLEM,
+  signature_mismatch: DEFAULT_SIGNATURE_PROBLEM,
+  missing_signature: {
+    code: "missing_signature",
+    detail: "Missing webhook signature header.",
+  },
+  malformed_header: {
+    code: "malformed_header",
+    detail: "Malformed webhook signature header.",
+  },
+  timestamp_skew: {
+    code: "timestamp_skew",
+    detail: "Webhook timestamp is outside the allowed replay window.",
+  },
+  payload_too_large: {
+    code: "payload_too_large",
+    detail: "Webhook payload exceeds the maximum allowed size.",
+  },
+  invalid_utf8: {
+    code: "invalid_utf8",
+    detail: "Webhook body is not valid UTF-8.",
+  },
+  invalid_json: {
+    code: "invalid_json",
+    detail: "Webhook body is not valid JSON.",
+  },
+  invalid_payload: {
+    code: "invalid_payload",
+    detail: "Invalid webhook payload.",
+  },
+  webhook_handler_error: {
+    code: "webhook_handler_error",
+    detail: "Webhook handler failed.",
+  },
+};
+
+function resolvePublicWebhookProblem(
+  status: WebhookProblemStatus,
+  code: PaymosWebhookErrorCode,
+): PublicWebhookProblem {
+  if (Object.prototype.hasOwnProperty.call(PUBLIC_WEBHOOK_PROBLEMS, code)) {
+    return PUBLIC_WEBHOOK_PROBLEMS[code];
+  }
+  if (status === 401) {
+    return DEFAULT_SIGNATURE_PROBLEM;
+  }
+  if (status === 413) {
+    return PUBLIC_WEBHOOK_PROBLEMS.payload_too_large;
+  }
+  if (status === 400) {
+    return PUBLIC_WEBHOOK_PROBLEMS.invalid_payload;
+  }
+  return PUBLIC_WEBHOOK_PROBLEMS.webhook_handler_error;
+}
 
 class PayloadTooLargeError extends Error {
   constructor() {
@@ -194,13 +274,29 @@ function isValidWebhookEnvelope(value: unknown): value is PaymosWebhookEvent {
   return true;
 }
 
-function jsonResponse(body: unknown, status: number): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
+function problemResponse(
+  status: WebhookProblemStatus,
+  code: string,
+  detail: string,
+): Response {
+  const title = HTTP_TITLES[status] ?? "Internal Server Error";
+  return new Response(
+    JSON.stringify({
+      type: `${PAYMOS_PROBLEM_TYPE_BASE}${code}`,
+      title,
+      status,
+      detail,
+      code,
+    }),
+    {
+      status,
+      headers: {
+        "content-type": "application/problem+json; charset=utf-8",
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+      },
     },
-  });
+  );
 }
 
 async function respondWithError(
@@ -211,28 +307,17 @@ async function respondWithError(
 ): Promise<Response> {
   if (onError) {
     try {
-      return await onError(error, { request, headers });
+      const response = await onError(error, { request, headers });
+      if (response !== undefined && response !== null) {
+        return response;
+      }
     } catch {
-      return jsonResponse(
-        {
-          error: {
-            code: error.code,
-            message: error.message,
-          },
-        },
-        error.status,
-      );
+      const fallback = resolvePublicWebhookProblem(error.status, error.code);
+      return problemResponse(error.status, fallback.code, fallback.detail);
     }
   }
-  return jsonResponse(
-    {
-      error: {
-        code: error.code,
-        message: error.message,
-      },
-    },
-    error.status,
-  );
+  const problem = resolvePublicWebhookProblem(error.status, error.code);
+  return problemResponse(error.status, problem.code, problem.detail);
 }
 
 /**
@@ -465,21 +550,38 @@ export function paymosWebhook<TData = Record<string, unknown>>(
       }
 
       // 6. Verify HMAC-SHA256 over the exact raw bytes (supports dual-v1 rotation + replay window).
-      const verification = await verifyWebhookSignature({
-        secret: resolvedSecret,
-        signatureHeader,
-        rawBody: rawBytes,
-        nowSeconds,
-        toleranceSeconds,
-      });
-
-      if (!verification.valid) {
+      let verification: Awaited<ReturnType<typeof verifyWebhookSignature>>;
+      try {
+        verification = await verifyWebhookSignature({
+          secret: resolvedSecret,
+          signatureHeader,
+          rawBody: rawBytes,
+          nowSeconds,
+          toleranceSeconds,
+        });
+      } catch {
         return respondWithError(
           {
             status: 401,
-            code: verification.reason,
-            reason: verification.reason,
-            message: verification.message,
+            code: "signature_mismatch",
+            reason: "signature_mismatch",
+            message: DEFAULT_SIGNATURE_PROBLEM.detail,
+          },
+          request,
+          headers,
+          options.onError,
+        );
+      }
+
+      if (!verification.valid) {
+        const { reason } = verification;
+        const publicProblem = resolvePublicWebhookProblem(401, reason);
+        return respondWithError(
+          {
+            status: 401,
+            code: reason,
+            reason,
+            message: publicProblem.detail,
           },
           request,
           headers,

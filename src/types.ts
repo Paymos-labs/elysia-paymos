@@ -1,5 +1,5 @@
 export const PAYMOS_API_BASE_URL = "https://api.paymos.io";
-export const PAYMOS_USER_AGENT = "paymos-elysia/1.0.0";
+export const PAYMOS_USER_AGENT = "paymos-elysia/1.0.1";
 export const DEFAULT_TIMEOUT_MS = 20_000;
 export const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const DEFAULT_WEBHOOK_MAX_BODY_BYTES = 1024 * 1024; // 1 MiB

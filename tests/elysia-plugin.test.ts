@@ -11,6 +11,40 @@ import {
   type PaymosWebhookEvent,
 } from "../src/index.js";
 
+async function expectProblemDetails(
+  res: Response,
+  expected: {
+    status: 400 | 401 | 413 | 500;
+    title: string;
+    code: string;
+    detail: string;
+  },
+  forbiddenSubstrings: readonly string[] = [],
+): Promise<Record<string, unknown>> {
+  expect(res.status).toBe(expected.status);
+  expect(res.headers.get("content-type")).toBe("application/problem+json; charset=utf-8");
+  expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(res.headers.get("cache-control")).toBe("no-store");
+
+  const rawText = await res.text();
+  for (const forbidden of forbiddenSubstrings) {
+    expect(rawText, `Response body leaked forbidden substring: ${forbidden}`).not.toContain(
+      forbidden,
+    );
+  }
+
+  const parsed = JSON.parse(rawText) as Record<string, unknown>;
+  expect("error" in parsed).toBe(false);
+  expect(parsed).toEqual({
+    type: `https://paymos.io/docs/errors/codes#${expected.code}`,
+    title: expected.title,
+    status: expected.status,
+    detail: expected.detail,
+    code: expected.code,
+  });
+  return parsed;
+}
+
 describe("paymos() Elysia plugin", () => {
   it("attaches a typed PaymosClient with scoped lifecycle and executes signed API calls", async () => {
     const fetchSpy = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -363,12 +397,11 @@ describe("paymosWebhook() Elysia plugin", () => {
         body: JSON.stringify({ pad: "x".repeat(200) }),
       }),
     );
-    expect(declaredRes.status).toBe(413);
-    expect(await declaredRes.json()).toEqual({
-      error: {
-        code: "payload_too_large",
-        message: "Webhook payload exceeds the maximum allowed size.",
-      },
+    await expectProblemDetails(declaredRes, {
+      status: 413,
+      title: "Payload Too Large",
+      code: "payload_too_large",
+      detail: "Webhook payload exceeds the maximum allowed size.",
     });
 
     const bigPayload = JSON.stringify({ pad: "y".repeat(200) });
@@ -396,7 +429,12 @@ describe("paymosWebhook() Elysia plugin", () => {
     } as RequestInit);
 
     const streamRes = await app.handle(chunkedReq);
-    expect(streamRes.status).toBe(413);
+    await expectProblemDetails(streamRes, {
+      status: 413,
+      title: "Payload Too Large",
+      code: "payload_too_large",
+      detail: "Webhook payload exceeds the maximum allowed size.",
+    });
     expect(onEvent).not.toHaveBeenCalled();
   });
 
@@ -436,14 +474,22 @@ describe("paymosWebhook() Elysia plugin", () => {
     } as RequestInit);
 
     const res = await app.handle(staleReq);
-    expect(res.status).toBe(401);
-    expect(((await res.json()) as { error: { code: string } }).error.code).toBe("timestamp_skew");
+    await expectProblemDetails(
+      res,
+      {
+        status: 401,
+        title: "Unauthorized",
+        code: "timestamp_skew",
+        detail: "Webhook timestamp is outside the allowed replay window.",
+      },
+      ["600s", "300s"],
+    );
     expect(streamCancelled).toBe(true);
     expect(pulled).toBeLessThanOrEqual(1);
     expect(onEvent).not.toHaveBeenCalled();
   });
 
-  it("fails closed when webhookSecret is empty, missing, or resolver fails", async () => {
+  it("fails closed when webhookSecret is empty, missing, or resolver fails and masks internal config errors as invalid_signature", async () => {
     const onEvent = vi.fn();
     const body =
       '{"event_id":"evt_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{}}';
@@ -455,7 +501,7 @@ describe("paymosWebhook() Elysia plugin", () => {
       undefined,
       () => "",
       () => {
-        throw new Error("boom");
+        throw new Error("VAULT_SECRET_RESOLVER_CRASH_CANARY");
       },
     ]) {
       const app = new Elysia().use(
@@ -475,14 +521,65 @@ describe("paymosWebhook() Elysia plugin", () => {
           body,
         }),
       );
-      expect(res.status).toBe(401);
-      const json = (await res.json()) as { error: { code: string } };
-      expect(json.error.code).toBe("empty_secret");
+      await expectProblemDetails(
+        res,
+        {
+          status: 401,
+          title: "Unauthorized",
+          code: "invalid_signature",
+          detail: "Webhook signature verification failed.",
+        },
+        ["empty_secret", "VAULT_SECRET_RESOLVER_CRASH_CANARY", "not configured"],
+      );
     }
     expect(onEvent).not.toHaveBeenCalled();
   });
 
-  it("rejects missing, malformed, expired, and tampered signatures with 401 without leaking secrets", async () => {
+  it("masks internal nowSeconds clock errors as generic 401 invalid_signature ProblemDetails", async () => {
+    const onEvent = vi.fn();
+    const body =
+      '{"event_id":"evt_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{}}';
+    const sig = await signWebhook({ secret: SECRET, timestamp: NOW, rawBody: body });
+
+    for (const badClock of [
+      () => {
+        throw new Error("INTERNAL_CLOCK_FAILURE_CANARY");
+      },
+      () => Number.NaN,
+      () => -1,
+    ]) {
+      const app = new Elysia().use(
+        paymosWebhook({
+          webhookSecret: SECRET,
+          nowSeconds: badClock,
+          onEvent,
+        }),
+      );
+      const res = await app.handle(
+        new Request("http://localhost/webhooks/paymos", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: sig.header,
+          },
+          body,
+        }),
+      );
+      await expectProblemDetails(
+        res,
+        {
+          status: 401,
+          title: "Unauthorized",
+          code: "invalid_signature",
+          detail: "Webhook signature verification failed.",
+        },
+        ["invalid_timestamp", "INTERNAL_CLOCK_FAILURE_CANARY"],
+      );
+    }
+    expect(onEvent).not.toHaveBeenCalled();
+  });
+
+  it("rejects missing, malformed, expired, and tampered signatures with 401 ProblemDetails without leaking secrets", async () => {
     const onEvent = vi.fn();
     const body =
       '{"event_id":"evt_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1"}}';
@@ -503,7 +600,12 @@ describe("paymosWebhook() Elysia plugin", () => {
         body,
       }),
     );
-    expect(missingRes.status).toBe(401);
+    await expectProblemDetails(missingRes, {
+      status: 401,
+      title: "Unauthorized",
+      code: "missing_signature",
+      detail: "Missing webhook signature header.",
+    });
 
     const malformedRes = await app.handle(
       new Request("http://localhost/webhooks/paymos", {
@@ -515,7 +617,12 @@ describe("paymosWebhook() Elysia plugin", () => {
         body,
       }),
     );
-    expect(malformedRes.status).toBe(401);
+    await expectProblemDetails(malformedRes, {
+      status: 401,
+      title: "Unauthorized",
+      code: "malformed_header",
+      detail: "Malformed webhook signature header.",
+    });
 
     const expiredSig = await signWebhook({ secret: SECRET, timestamp: NOW - 301, rawBody: body });
     const expiredRes = await app.handle(
@@ -528,9 +635,15 @@ describe("paymosWebhook() Elysia plugin", () => {
         body,
       }),
     );
-    expect(expiredRes.status).toBe(401);
-    expect(((await expiredRes.json()) as { error: { code: string } }).error.code).toBe(
-      "timestamp_skew",
+    await expectProblemDetails(
+      expiredRes,
+      {
+        status: 401,
+        title: "Unauthorized",
+        code: "timestamp_skew",
+        detail: "Webhook timestamp is outside the allowed replay window.",
+      },
+      ["301s", "300s"],
     );
 
     const validSig = await signWebhook({ secret: SECRET, timestamp: NOW, rawBody: body });
@@ -544,14 +657,20 @@ describe("paymosWebhook() Elysia plugin", () => {
         body: body.replace("inv_1", "inv_2"),
       }),
     );
-    expect(tamperedRes.status).toBe(401);
-    const tamperedText = await tamperedRes.text();
-    expect(tamperedText).not.toContain(SECRET);
-    expect(tamperedText).not.toContain(validSig.signature);
+    await expectProblemDetails(
+      tamperedRes,
+      {
+        status: 401,
+        title: "Unauthorized",
+        code: "invalid_signature",
+        detail: "Webhook signature verification failed.",
+      },
+      [SECRET, validSig.signature, "signature_mismatch"],
+    );
     expect(onEvent).not.toHaveBeenCalled();
   });
 
-  it("rejects validly signed invalid UTF-8, invalid JSON, non-object JSON, and invalid envelopes with HTTP 400", async () => {
+  it("rejects validly signed invalid UTF-8, invalid JSON, non-object JSON, invalid envelopes, and unreadable streams with HTTP 400 ProblemDetails", async () => {
     const onEvent = vi.fn();
     const app = new Elysia().use(
       paymosWebhook({
@@ -573,8 +692,12 @@ describe("paymosWebhook() Elysia plugin", () => {
         body: badUtf8,
       }),
     );
-    expect(utf8Res.status).toBe(400);
-    expect(((await utf8Res.json()) as { error: { code: string } }).error.code).toBe("invalid_utf8");
+    await expectProblemDetails(utf8Res, {
+      status: 400,
+      title: "Bad Request",
+      code: "invalid_utf8",
+      detail: "Webhook body is not valid UTF-8.",
+    });
 
     const badJson = "{not valid json";
     const jsonSig = await signWebhook({ secret: SECRET, timestamp: NOW, rawBody: badJson });
@@ -588,8 +711,40 @@ describe("paymosWebhook() Elysia plugin", () => {
         body: badJson,
       }),
     );
-    expect(jsonRes.status).toBe(400);
-    expect(((await jsonRes.json()) as { error: { code: string } }).error.code).toBe("invalid_json");
+    await expectProblemDetails(jsonRes, {
+      status: 400,
+      title: "Bad Request",
+      code: "invalid_json",
+      detail: "Webhook body is not valid JSON.",
+    });
+
+    // Failing request body stream returns 400 invalid_payload without leaking stream exception message
+    const failingStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(new Error("SENSITIVE_SOCKET_STREAM_ERR_CANARY"));
+      },
+    });
+    const streamErrRes = await app.handle(
+      new Request("http://localhost/webhooks/paymos", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: `t=${NOW},v1=${"a".repeat(64)}`,
+        },
+        body: failingStream,
+        duplex: "half",
+      } as RequestInit),
+    );
+    await expectProblemDetails(
+      streamErrRes,
+      {
+        status: 400,
+        title: "Bad Request",
+        code: "invalid_payload",
+        detail: "Invalid webhook payload.",
+      },
+      ["SENSITIVE_SOCKET_STREAM_ERR_CANARY"],
+    );
 
     // Non-object JSON AND JSON objects missing required Paymos envelope fields
     const invalidPayloads = [
@@ -618,16 +773,18 @@ describe("paymosWebhook() Elysia plugin", () => {
           body: badPayload,
         }),
       );
-      expect(res.status, `Expected 400 for ${badPayload}`).toBe(400);
-      expect(((await res.json()) as { error: { code: string } }).error.code).toBe(
-        "invalid_payload",
-      );
+      await expectProblemDetails(res, {
+        status: 400,
+        title: "Bad Request",
+        code: "invalid_payload",
+        detail: "Invalid webhook payload.",
+      });
     }
 
     expect(onEvent).not.toHaveBeenCalled();
   });
 
-  it("handles unhandled onEvent errors safely (500 without leaking stack), async resolvers, custom signatureHeader, and multiple mounts", async () => {
+  it("handles unhandled onEvent errors safely (500 ProblemDetails without leaking stack), async resolvers, custom signatureHeader, and multiple mounts", async () => {
     const body =
       '{"event_id":"evt_err","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{}}';
     const sig1 = await signWebhook({ secret: "whsec_live_1", timestamp: NOW, rawBody: body });
@@ -661,10 +818,16 @@ describe("paymosWebhook() Elysia plugin", () => {
         body,
       }),
     );
-    expect(errRes.status).toBe(500);
-    const errText = await errRes.text();
-    expect(errText).not.toContain("supersecret");
-    expect(errText).toContain("webhook_handler_error");
+    await expectProblemDetails(
+      errRes,
+      {
+        status: 500,
+        title: "Internal Server Error",
+        code: "webhook_handler_error",
+        detail: "Webhook handler failed.",
+      },
+      ["supersecret", "internal db"],
+    );
 
     const okRes = await app.handle(
       new Request("http://localhost/webhooks/sandbox", {
@@ -749,5 +912,156 @@ describe("paymosWebhook() Elysia plugin", () => {
     );
     expect(customErr.status).toBe(401);
     expect(await customErr.json()).toEqual({ customCode: "missing_signature" });
+  });
+
+  it("falls back to canonical RFC 9457 ProblemDetails with zero exception leakage when custom onError throws (sync or async)", async () => {
+    const validBody =
+      '{"event_id":"evt_fallback","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{}}';
+    const badJsonBody = "{broken";
+    const badJsonSig = await signWebhook({
+      secret: SECRET,
+      timestamp: NOW,
+      rawBody: badJsonBody,
+    });
+    const validSig = await signWebhook({
+      secret: SECRET,
+      timestamp: NOW,
+      rawBody: validBody,
+    });
+
+    const syncThrowApp = new Elysia()
+      .use(
+        paymosWebhook({
+          path: "/webhooks/sync-throw",
+          webhookSecret: SECRET,
+          maxBodyBytes: 256,
+          nowSeconds: NOW,
+          onEvent: () => {
+            throw new Error("ON_EVENT_SENSITIVE_CANARY");
+          },
+          onError: () => {
+            throw new Error("ON_ERROR_SYNC_SENSITIVE_CANARY");
+          },
+        }),
+      )
+      .use(
+        paymosWebhook({
+          path: "/webhooks/empty-secret-throw",
+          webhookSecret: "",
+          nowSeconds: NOW,
+          onEvent: () => undefined,
+          onError: async () => {
+            throw new Error("ON_ERROR_ASYNC_SENSITIVE_CANARY");
+          },
+        }),
+      );
+
+    // 401 missing_signature fallback when sync onError throws
+    const res401 = await syncThrowApp.handle(
+      new Request("http://localhost/webhooks/sync-throw", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: validBody,
+      }),
+    );
+    await expectProblemDetails(
+      res401,
+      {
+        status: 401,
+        title: "Unauthorized",
+        code: "missing_signature",
+        detail: "Missing webhook signature header.",
+      },
+      ["ON_ERROR_SYNC_SENSITIVE_CANARY"],
+    );
+
+    // 401 masked empty_secret fallback when async onError throws
+    const resMasked401 = await syncThrowApp.handle(
+      new Request("http://localhost/webhooks/empty-secret-throw", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: validSig.header,
+        },
+        body: validBody,
+      }),
+    );
+    await expectProblemDetails(
+      resMasked401,
+      {
+        status: 401,
+        title: "Unauthorized",
+        code: "invalid_signature",
+        detail: "Webhook signature verification failed.",
+      },
+      ["ON_ERROR_ASYNC_SENSITIVE_CANARY", "empty_secret", "not configured"],
+    );
+
+    // 400 invalid_json fallback when onError throws
+    const res400 = await syncThrowApp.handle(
+      new Request("http://localhost/webhooks/sync-throw", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: badJsonSig.header,
+        },
+        body: badJsonBody,
+      }),
+    );
+    await expectProblemDetails(
+      res400,
+      {
+        status: 400,
+        title: "Bad Request",
+        code: "invalid_json",
+        detail: "Webhook body is not valid JSON.",
+      },
+      ["ON_ERROR_SYNC_SENSITIVE_CANARY"],
+    );
+
+    // 413 payload_too_large fallback when onError throws
+    const res413 = await syncThrowApp.handle(
+      new Request("http://localhost/webhooks/sync-throw", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": "512",
+          [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: validSig.header,
+        },
+        body: "x".repeat(200),
+      }),
+    );
+    await expectProblemDetails(
+      res413,
+      {
+        status: 413,
+        title: "Payload Too Large",
+        code: "payload_too_large",
+        detail: "Webhook payload exceeds the maximum allowed size.",
+      },
+      ["ON_ERROR_SYNC_SENSITIVE_CANARY"],
+    );
+
+    // 500 webhook_handler_error fallback when both onEvent and onError throw
+    const res500 = await syncThrowApp.handle(
+      new Request("http://localhost/webhooks/sync-throw", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: validSig.header,
+        },
+        body: validBody,
+      }),
+    );
+    await expectProblemDetails(
+      res500,
+      {
+        status: 500,
+        title: "Internal Server Error",
+        code: "webhook_handler_error",
+        detail: "Webhook handler failed.",
+      },
+      ["ON_EVENT_SENSITIVE_CANARY", "ON_ERROR_SYNC_SENSITIVE_CANARY"],
+    );
   });
 });

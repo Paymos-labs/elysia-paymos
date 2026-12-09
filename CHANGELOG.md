@@ -5,6 +5,14 @@ All notable changes to `@paymos/elysia` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-09
+
+### Security & Changed
+
+- **RFC 9457 `ProblemDetails` webhook error responses (`paymosWebhook`)**: Converted all default HTTP error responses and `onError`-throws fallbacks to canonical RFC 9457 `ProblemDetails` (`Content-Type: application/problem+json; charset=utf-8`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`) with `{ type, title, status, detail, code }` linking to `https://paymos.io/docs/errors/codes#<code>`.
+- **Zero exception or server-config leakage**: Mapped all webhook failure codes strictly through static safe messages (never propagating raw `error.message` or `verification.message` into HTTP responses), wrapped `verifyWebhookSignature` calls fail-closed, and masked internal configuration/clock failures (`empty_secret`, `invalid_tolerance`, `invalid_timestamp`, `invalid_body`) to generic `401 invalid_signature` (`"Webhook signature verification failed."`) on default HTTP responses while preserving custom `onError` callbacks.
+- Updated `PAYMOS_USER_AGENT` to `paymos-elysia/1.0.1`.
+
 ## [1.0.0] - 2026-12-08
 
 ### Added
