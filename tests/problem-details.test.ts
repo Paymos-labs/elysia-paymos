@@ -9,6 +9,8 @@ vi.mock("../src/crypto.js", async (importOriginal) => {
   return {
     ...actual,
     verifyWebhookSignature: (...args: unknown[]) => mockVerifyWebhookSignature(...args),
+    verifyWebhookSignatureWithMatchedSecret: (...args: unknown[]) =>
+      mockVerifyWebhookSignature(...args),
   };
 });
 
@@ -20,7 +22,7 @@ const NOW = 1700000000;
 const VALID_HEADER =
   "t=1700000000,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b";
 const VALID_RAW_BODY =
-  '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}';
+  '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123","is_test":true}}';
 
 describe("RFC 9457 ProblemDetails verification masking and zero message leakage", () => {
   afterEach(() => {

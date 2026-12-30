@@ -4,8 +4,9 @@ import {
   MAX_WEBHOOK_TOLERANCE_SECONDS,
   MIN_WEBHOOK_TOLERANCE_SECONDS,
   PAYMOS_WEBHOOK_SIGNATURE_HEADER,
+  inferExpectedIsTestFromWebhookSecret,
   parseWebhookSignatureHeader,
-  verifyWebhookSignature,
+  verifyWebhookSignatureWithMatchedSecret,
   type WebhookVerificationFailureReason,
 } from "./crypto.js";
 import { PaymosConfigurationError } from "./errors.js";
@@ -19,6 +20,7 @@ export const DEFAULT_WEBHOOK_PATH = "/webhooks/paymos";
 export type PaymosWebhookErrorCode =
   | WebhookVerificationFailureReason
   | "missing_signature"
+  | "environment_mismatch"
   | "payload_too_large"
   | "invalid_utf8"
   | "invalid_json"
@@ -26,7 +28,7 @@ export type PaymosWebhookErrorCode =
   | "webhook_handler_error";
 
 export interface PaymosWebhookErrorContext {
-  readonly status: 400 | 401 | 413 | 500;
+  readonly status: 400 | 401 | 403 | 413 | 500;
   readonly code: PaymosWebhookErrorCode;
   readonly message: string;
   readonly reason?: WebhookVerificationFailureReason;
@@ -54,12 +56,18 @@ export interface PaymosWebhookHandlerContext {
 
 export type PaymosWebhookSecretResolver =
   | string
+  | readonly string[]
   | null
   | undefined
   | ((context: {
       readonly request: Request;
       readonly headers: Record<string, string | undefined>;
-    }) => string | null | undefined | Promise<string | null | undefined>);
+    }) =>
+      | string
+      | readonly string[]
+      | null
+      | undefined
+      | Promise<string | readonly string[] | null | undefined>);
 
 export type PaymosWebhookEventHandler<TData = Record<string, unknown>> = (
   event: PaymosWebhookEvent<TData>,
@@ -110,6 +118,7 @@ type WebhookProblemStatus = PaymosWebhookErrorContext["status"];
 const HTTP_TITLES: Readonly<Record<WebhookProblemStatus, string>> = {
   400: "Bad Request",
   401: "Unauthorized",
+  403: "Forbidden",
   413: "Payload Too Large",
   500: "Internal Server Error",
 };
@@ -143,6 +152,10 @@ const PUBLIC_WEBHOOK_PROBLEMS: Readonly<Record<PaymosWebhookErrorCode, PublicWeb
     code: "timestamp_skew",
     detail: "Webhook timestamp is outside the allowed replay window.",
   },
+  environment_mismatch: {
+    code: "environment_mismatch",
+    detail: "Webhook event environment does not match the signing secret environment.",
+  },
   payload_too_large: {
     code: "payload_too_large",
     detail: "Webhook payload exceeds the maximum allowed size.",
@@ -174,6 +187,9 @@ function resolvePublicWebhookProblem(
   }
   if (status === 401) {
     return DEFAULT_SIGNATURE_PROBLEM;
+  }
+  if (status === 403) {
+    return PUBLIC_WEBHOOK_PROBLEMS.environment_mismatch;
   }
   if (status === 413) {
     return PUBLIC_WEBHOOK_PROBLEMS.payload_too_large;
@@ -389,7 +405,7 @@ export function paymosWebhook<TData = Record<string, unknown>>(
     routePath,
     async ({ request, headers, set }) => {
       // 1. Fail closed when webhookSecret is missing or empty before reading body.
-      let resolvedSecret: string | null | undefined;
+      let resolvedSecret: string | readonly string[] | null | undefined;
       try {
         resolvedSecret =
           typeof options.webhookSecret === "function"
@@ -399,7 +415,13 @@ export function paymosWebhook<TData = Record<string, unknown>>(
         resolvedSecret = undefined;
       }
 
-      if (typeof resolvedSecret !== "string" || resolvedSecret.trim() === "") {
+      const hasValidSecret =
+        (typeof resolvedSecret === "string" && resolvedSecret.trim() !== "") ||
+        (Array.isArray(resolvedSecret) &&
+          resolvedSecret.length > 0 &&
+          resolvedSecret.every((item) => typeof item === "string" && item.trim() !== ""));
+
+      if (!hasValidSecret) {
         await cancelBodySafely(request);
         return respondWithError(
           {
@@ -550,9 +572,9 @@ export function paymosWebhook<TData = Record<string, unknown>>(
       }
 
       // 6. Verify HMAC-SHA256 over the exact raw bytes (supports dual-v1 rotation + replay window).
-      let verification: Awaited<ReturnType<typeof verifyWebhookSignature>>;
+      let verification: Awaited<ReturnType<typeof verifyWebhookSignatureWithMatchedSecret>>;
       try {
-        verification = await verifyWebhookSignature({
+        verification = await verifyWebhookSignatureWithMatchedSecret({
           secret: resolvedSecret,
           signatureHeader,
           rawBody: rawBytes,
@@ -648,6 +670,29 @@ export function paymosWebhook<TData = Record<string, unknown>>(
           headers,
           options.onError,
         );
+      }
+
+      // 7b. Enforce explicit signing-secret prefix (`whsec_live_` / `whsec_test_`) vs strict boolean `data.is_test`.
+      const expectedIsTest = inferExpectedIsTestFromWebhookSecret(verification.matchedSecret);
+      if (expectedIsTest !== null) {
+        const dataObj = parsed.data as Record<string, unknown>;
+        const hasOwnIsTest = Object.prototype.hasOwnProperty.call(dataObj, "is_test");
+        if (
+          !hasOwnIsTest ||
+          typeof dataObj.is_test !== "boolean" ||
+          dataObj.is_test !== expectedIsTest
+        ) {
+          return respondWithError(
+            {
+              status: 403,
+              code: "environment_mismatch",
+              message: PUBLIC_WEBHOOK_PROBLEMS.environment_mismatch.detail,
+            },
+            request,
+            headers,
+            options.onError,
+          );
+        }
       }
 
       // 8. Invoke verified user handler.

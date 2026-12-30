@@ -14,7 +14,7 @@ import {
 async function expectProblemDetails(
   res: Response,
   expected: {
-    status: 400 | 401 | 413 | 500;
+    status: 400 | 401 | 403 | 413 | 500;
     title: string;
     code: string;
     detail: string;
@@ -336,9 +336,14 @@ describe("paymosWebhook() Elysia plugin", () => {
 
   it("supports dual-v1 secret rotation pinned to the contract.json webhook vector", async () => {
     const rawBody =
-      '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}';
-    const contractHeader =
-      "t=1700000000,v1=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b";
+      '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123","is_test":true}}';
+    const rotated = await signWebhook({
+      secret: "whsec_test_previous",
+      secondarySecret: "whsec_test_secret",
+      timestamp: 1700000000,
+      rawBody,
+    });
+    const contractHeader = rotated.header;
 
     let matchedIndex = -1;
     let sigCount = 0;
@@ -785,10 +790,12 @@ describe("paymosWebhook() Elysia plugin", () => {
   });
 
   it("handles unhandled onEvent errors safely (500 ProblemDetails without leaking stack), async resolvers, custom signatureHeader, and multiple mounts", async () => {
-    const body =
-      '{"event_id":"evt_err","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{}}';
-    const sig1 = await signWebhook({ secret: "whsec_live_1", timestamp: NOW, rawBody: body });
-    const sig2 = await signWebhook({ secret: "whsec_test_2", timestamp: NOW, rawBody: body });
+    const liveBody =
+      '{"event_id":"evt_err","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"is_test":false}}';
+    const sandboxBody =
+      '{"event_id":"evt_err","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"is_test":true}}';
+    const sig1 = await signWebhook({ secret: "whsec_live_1", timestamp: NOW, rawBody: liveBody });
+    const sig2 = await signWebhook({ secret: "whsec_test_2", timestamp: NOW, rawBody: sandboxBody });
 
     const app = new Elysia()
       .use(
@@ -815,7 +822,7 @@ describe("paymosWebhook() Elysia plugin", () => {
       new Request("http://localhost/webhooks/live", {
         method: "POST",
         headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: sig1.header },
-        body,
+        body: liveBody,
       }),
     );
     await expectProblemDetails(
@@ -833,7 +840,7 @@ describe("paymosWebhook() Elysia plugin", () => {
       new Request("http://localhost/webhooks/sandbox", {
         method: "POST",
         headers: { "X-Custom-Paymos-Signature": sig2.header },
-        body,
+        body: sandboxBody,
       }),
     );
     expect(okRes.status).toBe(200);
@@ -1063,5 +1070,144 @@ describe("paymosWebhook() Elysia plugin", () => {
       },
       ["ON_EVENT_SENSITIVE_CANARY", "ON_ERROR_SYNC_SENSITIVE_CANARY"],
     );
+  });
+
+  it("R10-A5-07: enforces explicit whsec_live_/whsec_test_ prefix vs strict boolean data.is_test across single and rotated secrets", async () => {
+    const liveOnEvent = vi.fn();
+    const testOnEvent = vi.fn();
+    const rotatedOnEvent = vi.fn();
+    const genericOnEvent = vi.fn();
+
+    const app = new Elysia()
+      .use(
+        paymosWebhook({
+          path: "/webhooks/live-env",
+          webhookSecret: "whsec_live_primary",
+          nowSeconds: NOW,
+          onEvent: liveOnEvent,
+        }),
+      )
+      .use(
+        paymosWebhook({
+          path: "/webhooks/test-env",
+          webhookSecret: "whsec_test_primary",
+          nowSeconds: NOW,
+          onEvent: testOnEvent,
+        }),
+      )
+      .use(
+        paymosWebhook({
+          path: "/webhooks/rotated-env",
+          webhookSecret: ["whsec_live_rot_new", "whsec_test_rot_old"],
+          nowSeconds: NOW,
+          onEvent: rotatedOnEvent,
+        }),
+      )
+      .use(
+        paymosWebhook({
+          path: "/webhooks/generic-env",
+          webhookSecret: "whsec_generic_custom",
+          nowSeconds: NOW,
+          onEvent: genericOnEvent,
+        }),
+      );
+
+    const post = async (routePath: string, signingSecret: string, data: Record<string, unknown>) => {
+      const body = JSON.stringify({
+        event_id: "evt_env_check",
+        event_type: "invoice.paid",
+        version: 1,
+        occurred_at: NOW,
+        data,
+      });
+      const sig = await signWebhook({ secret: signingSecret, timestamp: NOW, rawBody: body });
+      return app.handle(
+        new Request(`http://localhost${routePath}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: sig.header,
+          },
+          body,
+        }),
+      );
+    };
+
+    // 1. whsec_live_* rejects true, missing, null, strings, numbers with 403 environment_mismatch
+    for (const badData of [
+      { invoice_id: "inv_1", is_test: true },
+      { invoice_id: "inv_2" },
+      { invoice_id: "inv_3", is_test: null },
+      { invoice_id: "inv_4", is_test: "false" },
+      { invoice_id: "inv_5", is_test: 0 },
+      { invoice_id: "inv_6", is_test: 1 },
+    ]) {
+      const res = await post("/webhooks/live-env", "whsec_live_primary", badData);
+      await expectProblemDetails(res, {
+        status: 403,
+        title: "Forbidden",
+        code: "environment_mismatch",
+        detail: "Webhook event environment does not match the signing secret environment.",
+      });
+    }
+    expect(liveOnEvent).not.toHaveBeenCalled();
+
+    const liveOk = await post("/webhooks/live-env", "whsec_live_primary", {
+      invoice_id: "inv_ok",
+      is_test: false,
+    });
+    expect(liveOk.status).toBe(200);
+    expect(liveOnEvent).toHaveBeenCalledTimes(1);
+
+    // 2. whsec_test_* rejects false, missing, "true", 1 with 403 environment_mismatch
+    for (const badData of [
+      { invoice_id: "inv_1", is_test: false },
+      { invoice_id: "inv_2" },
+      { invoice_id: "inv_3", is_test: "true" },
+      { invoice_id: "inv_4", is_test: 1 },
+    ]) {
+      const res = await post("/webhooks/test-env", "whsec_test_primary", badData);
+      await expectProblemDetails(res, {
+        status: 403,
+        title: "Forbidden",
+        code: "environment_mismatch",
+        detail: "Webhook event environment does not match the signing secret environment.",
+      });
+    }
+    expect(testOnEvent).not.toHaveBeenCalled();
+
+    const testOk = await post("/webhooks/test-env", "whsec_test_primary", {
+      invoice_id: "inv_ok",
+      is_test: true,
+    });
+    expect(testOk.status).toBe(200);
+    expect(testOnEvent).toHaveBeenCalledTimes(1);
+
+    // 3. Rotated secrets enforce the EXACT matched secret's prefix
+    const rotMismatch = await post("/webhooks/rotated-env", "whsec_test_rot_old", {
+      invoice_id: "inv_rot",
+      is_test: false,
+    });
+    expect(rotMismatch.status).toBe(403);
+    expect(rotatedOnEvent).not.toHaveBeenCalled();
+
+    const rotOkTest = await post("/webhooks/rotated-env", "whsec_test_rot_old", {
+      invoice_id: "inv_rot",
+      is_test: true,
+    });
+    expect(rotOkTest.status).toBe(200);
+    const rotOkLive = await post("/webhooks/rotated-env", "whsec_live_rot_new", {
+      invoice_id: "inv_rot",
+      is_test: false,
+    });
+    expect(rotOkLive.status).toBe(200);
+    expect(rotatedOnEvent).toHaveBeenCalledTimes(2);
+
+    // 4. Generic unprefixed whsec_* remains backwards compatible without data.is_test
+    const genericOk = await post("/webhooks/generic-env", "whsec_generic_custom", {
+      invoice_id: "inv_generic",
+    });
+    expect(genericOk.status).toBe(200);
+    expect(genericOnEvent).toHaveBeenCalledTimes(1);
   });
 });
