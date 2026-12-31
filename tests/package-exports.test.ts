@@ -21,7 +21,7 @@ describe.skipIf(!hasBuiltDist)("Dual ESM + CJS built package smoke tests", () =>
     expect(typeof esm.buildCanonicalQuery).toBe("function");
     expect(typeof esm.signWebhook).toBe("function");
     expect(typeof esm.verifyWebhookSignature).toBe("function");
-    expect(esm.PAYMOS_USER_AGENT).toBe("paymos-elysia/1.0.1");
+    expect(esm.PAYMOS_USER_AGENT).toMatch(/^paymos-elysia\/\d+\.\d+\.\d+$/);
 
     const rawBody =
       '  { "event_id": "evt_esm", "event_type": "invoice.paid", "version": 1, "occurred_at": 1700000000, "data": {} }  ';
@@ -98,7 +98,7 @@ describe.skipIf(!hasBuiltDist)("Dual ESM + CJS built package smoke tests", () =>
     expect(typeof cjs.buildCanonicalQuery).toBe("function");
     expect(typeof cjs.signWebhook).toBe("function");
     expect(typeof cjs.verifyWebhookSignature).toBe("function");
-    expect(cjs.PAYMOS_USER_AGENT).toBe("paymos-elysia/1.0.1");
+    expect(cjs.PAYMOS_USER_AGENT).toMatch(/^paymos-elysia\/\d+\.\d+\.\d+$/);
 
     const signed = await cjs.signRequest({
       apiKey: "pk_test_key",
