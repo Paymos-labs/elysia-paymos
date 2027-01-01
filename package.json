@@ -1,6 +1,6 @@
 {
   "name": "@paymos/elysia",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Official Elysia plugin for Paymos custodial crypto payment processing — zero-dependency Web Crypto HMAC-SHA256 API client and raw-body webhook verification for USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 mainnet networks.",
   "keywords": [
     "elysia",
